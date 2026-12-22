@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "cat-tool": {
+      "command": "%LOCALAPPDATA%\\cat-tool\\cat-tool.exe",
+      "args": ["--mcp"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}
