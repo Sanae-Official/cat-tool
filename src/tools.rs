@@ -118,6 +118,24 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["path", "pattern"]
             }
+        },
+        {
+            "name": "render_pptx",
+            "description": "Headless PPTX to PNG slide renderer with dual engine: native WPS/PowerPoint COM (default in auto mode) and portable LibreOffice + pypdfium2 fallback.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pptx": { "type": "string", "description": "Path to the input .pptx file." },
+                    "out_dir": { "type": "string", "description": "Output directory for slide_XX.png (default: _preview_<stem> beside the PPTX)." },
+                    "engine": { "type": "string", "enum": ["auto", "wps", "libreoffice"], "description": "Render engine: 'auto' (try WPS COM first, fallback to LibreOffice), 'wps', or 'libreoffice' (default 'auto')." },
+                    "pages": { "type": "array", "items": { "type": "integer" }, "description": "Optional 1-based slide numbers to render (default: all slides)." },
+                    "scale": { "type": "number", "description": "Render scale factor (default 1.5; ~1440x810 for 16:9)." },
+                    "soffice": { "type": "string", "description": "Optional path to soffice.exe (LibreOffice fallback)." },
+                    "python": { "type": "string", "description": "Optional Python executable path for pypdfium2 (default 'python')." },
+                    "timeout_sec": { "type": "integer", "description": "Timeout in seconds for render steps (default 180)." }
+                },
+                "required": ["pptx"]
+            }
         }
     ])
 }
@@ -130,6 +148,7 @@ pub fn dispatch(name: &str, args: &Value) -> Result<Value, String> {
         "read_file_slice" => tool_read_file_slice(args),
         "write_utf8" => tool_write_utf8(args),
         "search_text" => tool_search_text(args),
+        "render_pptx" => tool_render_pptx(args),
         _ => Err(format!("Unknown tool: {}", name)),
     }
 }
@@ -627,4 +646,383 @@ fn tool_search_text(args: &Value) -> Result<Value, String> {
         "capped": capped,
         "matches": matches
     }))
+}
+
+fn find_soffice(explicit: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            return Ok(pb);
+        }
+        return Err(format!("Specified soffice not found: {}", p));
+    }
+    if let Ok(env_p) = std::env::var("CAT_TOOL_SOFFICE") {
+        let pb = PathBuf::from(&env_p);
+        if pb.exists() {
+            return Ok(pb);
+        }
+    }
+    let candidates = [
+        r"F:\AI模型\工具\LibreOffice\program\soffice.exe",
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ];
+    for c in candidates {
+        let pb = PathBuf::from(c);
+        if pb.exists() {
+            return Ok(pb);
+        }
+    }
+    Err("LibreOffice soffice.exe not found. Pass --soffice or set CAT_TOOL_SOFFICE.".to_string())
+}
+
+fn path_to_file_uri(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    if s.starts_with('/') {
+        format!("file://{}", s)
+    } else {
+        format!("file:///{}", s)
+    }
+}
+
+fn clean_abs_path(p: &Path) -> String {
+    let abs = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = abs.to_string_lossy().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn render_pptx_via_wps(
+    pptx_path: &Path,
+    out_dir: &Path,
+    pages: &[u64],
+    scale: f64,
+    timeout_sec: u64,
+) -> Result<Value, String> {
+    if !cfg!(windows) {
+        return Err("WPS COM engine is only supported on Windows.".to_string());
+    }
+    let abs_pptx = clean_abs_path(pptx_path);
+    let abs_out = clean_abs_path(out_dir);
+    let pages_csv = pages
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let ps_script = r#"$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+$pptx = $env:CAT_WPS_PPTX
+$outDir = $env:CAT_WPS_OUT_DIR
+$pagesCsv = $env:CAT_WPS_PAGES
+$scale = [double]$env:CAT_WPS_SCALE
+$app = $null
+$progUsed = $null
+$lastErr = ''
+foreach ($prog in @('Kwpp.Application', 'KWPP.Application', 'PowerPoint.Application')) {
+    try {
+        $app = New-Object -ComObject $prog
+        $progUsed = $prog
+        break
+    } catch {
+        $lastErr = "$prog : $($_.Exception.Message)"
+    }
+}
+if ($null -eq $app) {
+    throw "No WPS/PowerPoint COM server available ($lastErr)"
+}
+$pres = $null
+try {
+    $pres = $app.Presentations.Open($pptx, -1, 0, 0)
+    $total = [int]$pres.Slides.Count
+    $sw = [double]$pres.PageSetup.SlideWidth
+    $sh = [double]$pres.PageSetup.SlideHeight
+    if ($sw -le 0 -or $sh -le 0) { $sw = 960.0; $sh = 540.0 }
+    $w = [int][Math]::Max(320, [Math]::Round($sw * $scale))
+    $h = [int][Math]::Max(180, [Math]::Round($sh * $scale))
+    if ($pagesCsv -and $pagesCsv.Trim().Length -gt 0) {
+        $target = @($pagesCsv.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ } | Sort-Object -Unique)
+    } else {
+        $target = @(1..$total)
+    }
+    $slides = New-Object System.Collections.ArrayList
+    foreach ($pno in $target) {
+        if ($pno -ge 1 -and $pno -le $total) {
+            $name = ('slide_{0:D2}.png' -f $pno)
+            $outPng = Join-Path $outDir $name
+            $pres.Slides.Item($pno).Export($outPng, 'PNG', $w, $h)
+            $fi = Get-Item -LiteralPath $outPng
+            [void]$slides.Add([ordered]@{
+                page = $pno
+                path = $outPng
+                width = $w
+                height = $h
+                bytes = [int64]$fi.Length
+            })
+        }
+    }
+    $res = [ordered]@{
+        prog_id = $progUsed
+        total_pages = $total
+        slides = $slides
+    }
+    Write-Output ($res | ConvertTo-Json -Compress -Depth 5)
+} finally {
+    if ($null -ne $pres) { try { $pres.Close() } catch {} }
+    if ($null -ne $app) {
+        try { $app.Quit() } catch {}
+        try { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($app) | Out-Null } catch {}
+    }
+}"#;
+
+    let mut env = HashMap::new();
+    env.insert("CAT_WPS_PPTX".to_string(), abs_pptx);
+    env.insert("CAT_WPS_OUT_DIR".to_string(), abs_out);
+    env.insert("CAT_WPS_PAGES".to_string(), pages_csv);
+    env.insert("CAT_WPS_SCALE".to_string(), format!("{}", scale));
+
+    let ps_args = vec![
+        "-NoProfile".to_string(),
+        "-NonInteractive".to_string(),
+        "-ExecutionPolicy".to_string(),
+        "Bypass".to_string(),
+        "-Command".to_string(),
+        ps_script.to_string(),
+    ];
+
+    let ps_val = run_command_core(
+        "powershell.exe",
+        &ps_args,
+        None,
+        Some(&env),
+        timeout_sec,
+        DEFAULT_MAX_OUTPUT_BYTES,
+    )?;
+
+    if !ps_val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return Err(format!(
+            "WPS COM render failed: {}",
+            ps_val.get("stderr").and_then(|s| s.as_str()).unwrap_or("").trim()
+        ));
+    }
+
+    let stdout_str = ps_val.get("stdout").and_then(|s| s.as_str()).unwrap_or("").trim();
+    let json_line = stdout_str
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .unwrap_or(stdout_str);
+    let parsed: Value = serde_json::from_str(json_line)
+        .map_err(|e| format!("Failed to parse WPS renderer JSON ({}): {}", e, stdout_str))?;
+
+    let slides = match parsed.get("slides") {
+        Some(v) if v.is_array() => v.clone(),
+        Some(v) if v.is_object() => json!([v.clone()]),
+        _ => json!([]),
+    };
+    let rendered_count = slides.as_array().map(|a| a.len()).unwrap_or(0);
+
+    Ok(json!({
+        "engine": "wps",
+        "prog_id": parsed.get("prog_id").and_then(|v| v.as_str()).unwrap_or("Kwpp.Application"),
+        "total_pages": parsed.get("total_pages").and_then(|v| v.as_u64()).unwrap_or(0),
+        "rendered_count": rendered_count,
+        "slides": slides
+    }))
+}
+
+fn tool_render_pptx(args: &Value) -> Result<Value, String> {
+    let start = Instant::now();
+    let pptx_str = get_str(args, "pptx").ok_or("Missing required field: 'pptx'")?;
+    let pptx_path = PathBuf::from(pptx_str);
+    if !pptx_path.exists() {
+        return Err(format!("PPTX not found: {}", pptx_str));
+    }
+    let engine = get_str(args, "engine").unwrap_or("auto").to_lowercase();
+    let scale = args.get("scale").and_then(|x| x.as_f64()).unwrap_or(1.5);
+    let timeout_sec = args.get("timeout_sec").and_then(|x| x.as_u64()).unwrap_or(180);
+
+    let stem = pptx_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("slides");
+    let out_dir = match get_str(args, "out_dir") {
+        Some(d) if !d.is_empty() => PathBuf::from(d),
+        _ => pptx_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("_preview_{}", stem)),
+    };
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Failed to create out_dir '{}': {}", out_dir.display(), e))?;
+
+    let pages: Vec<u64> = args
+        .get("pages")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+        .unwrap_or_default();
+
+    let mut wps_fallback_reason: Option<String> = None;
+    if engine == "wps" || engine == "auto" {
+        match render_pptx_via_wps(&pptx_path, &out_dir, &pages, scale, timeout_sec) {
+            Ok(mut wps_res) => {
+                if let Some(obj) = wps_res.as_object_mut() {
+                    obj.insert("ok".to_string(), json!(true));
+                    obj.insert("pptx".to_string(), json!(pptx_str));
+                    obj.insert("out_dir".to_string(), json!(out_dir.to_string_lossy()));
+                    obj.insert("duration_ms".to_string(), json!(start.elapsed().as_millis() as u64));
+                }
+                return Ok(wps_res);
+            }
+            Err(e) => {
+                if engine == "wps" {
+                    return Err(e);
+                }
+                wps_fallback_reason = Some(e);
+            }
+        }
+    } else if engine != "libreoffice" {
+        return Err(format!("Unsupported engine '{}'. Expected 'auto', 'wps', or 'libreoffice'.", engine));
+    }
+
+    let soffice = find_soffice(get_str(args, "soffice"))?;
+    let python = get_str(args, "python").unwrap_or("python");
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_root = std::env::temp_dir().join(format!("cat_lo_{}_{}", std::process::id(), stamp));
+    let prof_dir = tmp_root.join("profile");
+    let pdf_dir = tmp_root.join("pdf");
+    fs::create_dir_all(&pdf_dir)
+        .map_err(|e| format!("Failed to create temp pdf dir: {}", e))?;
+
+    let prof_arg = format!("-env:UserInstallation={}", path_to_file_uri(&prof_dir));
+    let lo_args = vec![
+        prof_arg,
+        "--headless".to_string(),
+        "--nologo".to_string(),
+        "--nodefault".to_string(),
+        "--nofirststartwizard".to_string(),
+        "--convert-to".to_string(),
+        "pdf".to_string(),
+        "--outdir".to_string(),
+        pdf_dir.to_string_lossy().to_string(),
+        pptx_path.to_string_lossy().to_string(),
+    ];
+
+    let lo_res = run_command_core(
+        &soffice.to_string_lossy(),
+        &lo_args,
+        None,
+        None,
+        timeout_sec,
+        DEFAULT_MAX_OUTPUT_BYTES,
+    );
+
+    let lo_val = match lo_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_root);
+            return Err(e);
+        }
+    };
+    if !lo_val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+        let _ = fs::remove_dir_all(&tmp_root);
+        return Err(format!(
+            "LibreOffice conversion failed: {}",
+            lo_val.get("stderr").and_then(|s| s.as_str()).unwrap_or("")
+        ));
+    }
+
+    let mut pdf_path = pdf_dir.join(format!("{}.pdf", stem));
+    if !pdf_path.exists() {
+        if let Ok(entries) = fs::read_dir(&pdf_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("pdf") {
+                    pdf_path = p;
+                    break;
+                }
+            }
+        }
+    }
+    if !pdf_path.exists() {
+        let _ = fs::remove_dir_all(&tmp_root);
+        return Err("No PDF generated by LibreOffice.".to_string());
+    }
+
+    let pages_csv = pages
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let py_code = r#"import json, sys
+from pathlib import Path
+import pypdfium2 as pdfium
+pdf_path, out_dir, scale, pages_csv = Path(sys.argv[1]), Path(sys.argv[2]), float(sys.argv[3]), sys.argv[4]
+doc = pdfium.PdfDocument(str(pdf_path))
+total = len(doc)
+target = sorted(set(int(x) for x in pages_csv.split(',') if x.strip())) if pages_csv.strip() else list(range(1, total + 1))
+slides = []
+for pno in target:
+    if 1 <= pno <= total:
+        img = doc[pno - 1].render(scale=scale).to_pil()
+        out_png = out_dir / f'slide_{pno:02d}.png'
+        img.save(str(out_png))
+        slides.append({'page': pno, 'path': str(out_png), 'width': img.width, 'height': img.height, 'bytes': out_png.stat().st_size})
+doc.close()
+print(json.dumps({'total_pages': total, 'slides': slides}, ensure_ascii=False))"#;
+
+    let py_args = vec![
+        "-u".to_string(),
+        "-c".to_string(),
+        py_code.to_string(),
+        pdf_path.to_string_lossy().to_string(),
+        out_dir.to_string_lossy().to_string(),
+        format!("{}", scale),
+        pages_csv,
+    ];
+
+    let py_res = run_command_core(
+        python,
+        &py_args,
+        None,
+        None,
+        timeout_sec,
+        DEFAULT_MAX_OUTPUT_BYTES,
+    );
+    let _ = fs::remove_dir_all(&tmp_root);
+
+    let py_val = py_res?;
+    if !py_val.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return Err(format!(
+            "pypdfium2 render failed: {}",
+            py_val.get("stderr").and_then(|s| s.as_str()).unwrap_or("")
+        ));
+    }
+    let stdout_str = py_val.get("stdout").and_then(|s| s.as_str()).unwrap_or("").trim();
+    let parsed: Value = serde_json::from_str(stdout_str)
+        .map_err(|e| format!("Failed to parse renderer JSON ({}): {}", e, stdout_str))?;
+    let slides = parsed.get("slides").cloned().unwrap_or_else(|| json!([]));
+    let rendered_count = slides.as_array().map(|a| a.len()).unwrap_or(0);
+
+    let mut out = json!({
+        "ok": true,
+        "engine": "libreoffice",
+        "pptx": pptx_str,
+        "out_dir": out_dir.to_string_lossy(),
+        "soffice": soffice.to_string_lossy(),
+        "total_pages": parsed.get("total_pages").and_then(|v| v.as_u64()).unwrap_or(0),
+        "rendered_count": rendered_count,
+        "slides": slides,
+        "duration_ms": start.elapsed().as_millis() as u64
+    });
+    if let Some(reason) = wps_fallback_reason {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("wps_fallback_reason".to_string(), json!(reason));
+        }
+    }
+    Ok(out)
 }

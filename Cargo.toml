@@ -1,8 +1,8 @@
 [package]
 name = "cat-tool"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Dual-mode Rust CLI + MCP stdio server for reliable Windows process, Python, Git, and UTF-8 file operations without PowerShell quoting or encoding issues."
+description = "Dual-mode Rust CLI + MCP stdio server for reliable Windows process, Python, Git, PPTX rendering, and UTF-8 file operations without PowerShell quoting or encoding issues."
 license = "MIT"
 
 [dependencies]

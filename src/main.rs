@@ -33,7 +33,10 @@ MODES:
       Write UTF-8 (no BOM) text to a file.
 
   cat-tool search <path> <pattern> [--regex] [--case-sensitive] [--max-matches <n>]
-      Fast recursive text/regex search.",
+      Fast recursive text/regex search.
+
+  cat-tool render-pptx <input.pptx> [--out-dir <dir>] [--engine auto|wps|libreoffice] [--pages 1,2,15] [--scale 1.5] [--soffice <exe>] [--python <exe>] [--timeout <sec>]
+      Headless PPTX to PNG renderer (WPS COM primary + LibreOffice/pypdfium2 fallback).",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -304,6 +307,55 @@ fn main() {
                 "max_matches": max_matches
             });
             emit_and_exit(tools::dispatch("search_text", &payload));
+        }
+        "render-pptx" => {
+            if args.len() < 2 {
+                emit_and_exit(Err("Usage: cat-tool render-pptx <input.pptx> [--out-dir <dir>] [--engine auto|wps|libreoffice] [--pages 1,2,15] [--scale 1.5] [--soffice <exe>] [--python <exe>] [--timeout <sec>]".to_string()));
+            }
+            let mut payload = json!({ "pptx": &args[1] });
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--out-dir" if i + 1 < args.len() => {
+                        payload["out_dir"] = json!(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--engine" if i + 1 < args.len() => {
+                        payload["engine"] = json!(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--pages" if i + 1 < args.len() => {
+                        let nums: Vec<u64> = args[i + 1]
+                            .split(',')
+                            .filter_map(|s| s.trim().parse::<u64>().ok())
+                            .collect();
+                        payload["pages"] = json!(nums);
+                        i += 2;
+                    }
+                    "--scale" if i + 1 < args.len() => {
+                        if let Ok(sc) = args[i + 1].parse::<f64>() {
+                            payload["scale"] = json!(sc);
+                        }
+                        i += 2;
+                    }
+                    "--soffice" if i + 1 < args.len() => {
+                        payload["soffice"] = json!(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--python" if i + 1 < args.len() => {
+                        payload["python"] = json!(&args[i + 1]);
+                        i += 2;
+                    }
+                    "--timeout" if i + 1 < args.len() => {
+                        if let Ok(t) = args[i + 1].parse::<u64>() {
+                            payload["timeout_sec"] = json!(t);
+                        }
+                        i += 2;
+                    }
+                    _ => i += 1,
+                }
+            }
+            emit_and_exit(tools::dispatch("render_pptx", &payload));
         }
         other => emit_and_exit(Err(format!(
             "Unknown subcommand '{}'. Run 'cat-tool --help' for usage.",
